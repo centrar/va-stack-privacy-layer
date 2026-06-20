@@ -1,7 +1,5 @@
 export type PrivacyLevel = "MAXIMUM" | "HIGH" | "MEDIUM" | "STANDARD" | "LOW";
 
-// NOTE: SENSITIVITY_THRESHOLDS is also exported from this file for backward compatibility.
-// The canonical source is src/lib/constants.ts — keep these in sync.
 export const SENSITIVITY_THRESHOLDS = {
   MAXIMUM: 75,
   HIGH: 55,
@@ -33,9 +31,18 @@ export interface PrivacyStep {
   status: "completed" | "processing" | "pending";
 }
 
+export interface PiiEntity {
+  type: string;
+  value: string;
+  start: number;
+  end: number;
+  score: number;
+}
+
 export interface SensitivityAnalysis {
   category: string;
   keywords: string[];
+  piiEntities: PiiEntity[];
   sensitivityScore: number; // 0-100
   recommendedLevel: PrivacyLevel;
   reasons: string[];
@@ -47,7 +54,7 @@ const SENSITIVITY_KEYWORDS: Record<string, { keywords: string[]; weight: number 
     weight: 40
   },
   financial: {
-    keywords: ["bank", "credit card", "account", "transaction", "salary", "income", "tax", "investment", "stock", "password", "pin", "ssn", "social security", "routing", "balance", "loan", "mortgage", "crypto", "wallet", "iban", "swift"],
+    keywords: ["bank", "account", "transaction", "salary", "income", "tax", "investment", "stock", "password", "pin", "routing", "balance", "loan", "mortgage", "crypto", "wallet", "iban", "swift"],
     weight: 38
   },
   legal: {
@@ -55,7 +62,7 @@ const SENSITIVITY_KEYWORDS: Record<string, { keywords: string[]; weight: number 
     weight: 36
   },
   personal_identity: {
-    keywords: ["ssn", "passport", "driver license", "id", "birthdate", "address", "phone number", "email", "social security", "national id", "biometric", "fingerprint", "face scan", "dna", "family", "children", "spouse"],
+    keywords: ["passport", "driver license", "id", "birthdate", "address", "national id", "biometric", "fingerprint", "face scan", "dna", "family", "children", "spouse"],
     weight: 35
   },
   government: {
@@ -89,39 +96,89 @@ const SENSITIVITY_KEYWORDS: Record<string, { keywords: string[]; weight: number 
 };
 
 /**
+ * Validates a number sequence using the Luhn algorithm.
+ * Used primarily for Credit Card validation.
+ */
+function luhnCheck(num: string): boolean {
+  const digits = num.replace(/\D/g, '');
+  if (digits.length < 13 || digits.length > 19) return false;
+  
+  let sum = 0;
+  let isEven = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let d = parseInt(digits.charAt(i), 10);
+    if (isEven) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+    isEven = !isEven;
+  }
+  return sum % 10 === 0;
+}
+
+/**
  * Analyzes the sensitivity of input text and recommends a privacy level.
  * 
- * Uses keyword matching across 11 categories (medical, financial, legal, etc.)
- * with weighted scoring to determine sensitivity score (0-100).
- * 
- * @param request - The user's request/query text
- * @param data - Optional additional data to analyze
- * @returns Sensitivity analysis with score, keywords, and recommended level
- * 
- * @example
- * ```typescript
- * const analysis = analyzeSensitivity(
- *   "Analyze this patient record",
- *   "Patient ID: 12345, Diagnosis: Diabetes"
- * );
- * console.log(analysis.sensitivityScore); // 85
- * console.log(analysis.recommendedLevel); // "MAXIMUM"
- * ```
+ * Incorporates microsoft/presidio style PII detection architectures
+ * alongside traditional weighted keyword matching.
  */
 function analyzeSensitivity(request: string, data?: string): SensitivityAnalysis {
-  const text = `${request} ${data || ""}`.toLowerCase();
+  const text = `${request} ${data || ""}`;
+  const lowerText = text.toLowerCase();
 
   let totalScore = 0;
   const matchedCategories: string[] = [];
   const matchedKeywords: string[] = [];
   const reasons: string[] = [];
+  const piiEntities: PiiEntity[] = [];
 
+  // --- Presidio-style PII Detection ---
+  
+  // 1. Email Address Recognizer
+  const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g;
+  let match;
+  while ((match = emailRegex.exec(text)) !== null) {
+    piiEntities.push({ type: "EMAIL_ADDRESS", value: match[0], start: match.index, end: match.index + match[0].length, score: 1.0 });
+    totalScore += 25; 
+  }
+
+  // 2. Phone Number Recognizer (US/Intl basic)
+  const phoneRegex = /\b(?:\+?1[-. ]?)?\(?([0-9]{3})\)?[-. ]?([0-9]{3})[-. ]?([0-9]{4})\b/g;
+  while ((match = phoneRegex.exec(text)) !== null) {
+    piiEntities.push({ type: "PHONE_NUMBER", value: match[0], start: match.index, end: match.index + match[0].length, score: 0.85 });
+    totalScore += 20;
+  }
+
+  // 3. US SSN Recognizer (with boundary constraints)
+  const ssnRegex = /\b(?!000|666)[0-8][0-9]{2}[- ]?(?!00)[0-9]{2}[- ]?(?!0000)[0-9]{4}\b/g;
+  while ((match = ssnRegex.exec(text)) !== null) {
+    piiEntities.push({ type: "US_SSN", value: match[0], start: match.index, end: match.index + match[0].length, score: 0.95 });
+    totalScore += 50; 
+  }
+
+  // 4. Credit Card Recognizer (Regex + Luhn checksum validation)
+  const ccRegex = /\b(?:\d[ -]*?){13,19}\b/g;
+  while ((match = ccRegex.exec(text)) !== null) {
+    if (luhnCheck(match[0])) {
+      piiEntities.push({ type: "CREDIT_CARD", value: match[0], start: match.index, end: match.index + match[0].length, score: 1.0 });
+      totalScore += 60; 
+    }
+  }
+
+  if (piiEntities.length > 0) {
+    const types = Array.from(new Set(piiEntities.map(e => e.type))).join(", ");
+    reasons.push(`Detected ${piiEntities.length} PII entity/entities (${types}) via robust pattern matching.`);
+    matchedCategories.push("personal_identity");
+  }
+
+  // --- Keyword Matching (Fallback & Context) ---
   for (const [category, config] of Object.entries(SENSITIVITY_KEYWORDS)) {
     let categoryMatches = 0;
     const categoryKeywords: string[] = [];
     
     for (const keyword of config.keywords) {
-      if (text.includes(keyword.toLowerCase())) {
+      if (lowerText.includes(keyword.toLowerCase())) {
         categoryMatches++;
         categoryKeywords.push(keyword);
       }
@@ -129,14 +186,16 @@ function analyzeSensitivity(request: string, data?: string): SensitivityAnalysis
     
     if (categoryMatches > 0) {
       totalScore += config.weight + (categoryMatches * 3);
-      matchedCategories.push(category);
+      if (!matchedCategories.includes(category)) {
+        matchedCategories.push(category);
+      }
       matchedKeywords.push(...categoryKeywords);
       
       const categoryNames: Record<string, string> = {
         medical: "Medical/health information detected",
         financial: "Financial/banking data detected",
         legal: "Legal/attorney-privileged content detected",
-        personal_identity: "Personal identity information (PII) detected",
+        personal_identity: "Personal identity keywords detected",
         government: "Government/classified information detected",
         business_strategy: "Business strategy/internal documents detected",
         credentials: "Credentials/secrets detected",
@@ -145,11 +204,15 @@ function analyzeSensitivity(request: string, data?: string): SensitivityAnalysis
         analytics: "Analytics/aggregate data detected",
         public: "Public/general information detected"
       };
-      reasons.push(categoryNames[category] || `${category} detected`);
+      
+      // Prevent duplicate reasoning if PII engine already flagged it
+      if (!(category === "personal_identity" && piiEntities.length > 0)) {
+         reasons.push(categoryNames[category] || `${category} detected`);
+      }
     }
   }
 
-  // Length heuristic - longer documents with company data might be sensitive
+  // Length heuristic - longer documents might hide sensitive data
   if ((data?.length || 0) > 2000) {
     totalScore += 5;
     reasons.push("Large document detected - increased scrutiny applied");
@@ -174,37 +237,22 @@ function analyzeSensitivity(request: string, data?: string): SensitivityAnalysis
 
   // Determine primary category
   let primaryCategory = matchedCategories[0] || "general";
-  if (matchedCategories.includes("medical") || matchedCategories.includes("government")) {
-    primaryCategory = matchedCategories.find(c => c === "medical" || c === "government") || primaryCategory;
+  if (matchedCategories.includes("medical") || matchedCategories.includes("government") || piiEntities.length > 0) {
+    primaryCategory = matchedCategories.find(c => c === "medical" || c === "government" || c === "personal_identity") || primaryCategory;
   }
 
   return {
     category: primaryCategory,
     keywords: Array.from(new Set(matchedKeywords)),
+    piiEntities,
     sensitivityScore: totalScore,
     recommendedLevel,
-    reasons
+    reasons: Array.from(new Set(reasons))
   };
 }
 
 /**
  * Gets the privacy method details for a given privacy level.
- * 
- * Returns comprehensive information about the privacy method including:
- * - Processing method and description
- * - Speed and quality characteristics
- * - Security guarantees
- * - Step-by-step processing pipeline
- * 
- * @param level - The privacy level (MAXIMUM, HIGH, MEDIUM, STANDARD, LOW)
- * @returns Complete privacy method details
- * 
- * @example
- * ```typescript
- * const result = getPrivacyResult("MAXIMUM");
- * console.log(result.method); // "Local Model"
- * console.log(result.dataNeverLeavesDevice); // true
- * ```
  */
 function getPrivacyResult(level: PrivacyLevel): PrivacyResult {
   const results: Record<PrivacyLevel, PrivacyResult> = {
@@ -329,41 +377,9 @@ export interface ProcessResponse {
 
 /**
  * Main function for privacy-aware processing.
- * 
- * Analyzes input sensitivity, selects appropriate privacy method,
- * and returns simulated processing results.
- * 
- * **Input Validation:**
- * - Request must be non-empty string (max 10,000 chars)
- * - Data must be string (max 100,000 chars) if provided
- * 
- * **Processing Steps:**
- * 1. Validate inputs
- * 2. Analyze sensitivity
- * 3. Determine privacy level (or use override)
- * 4. Get privacy method details
- * 5. Simulate AI processing
- * 
- * @param req - Processing request with text and optional override
- * @returns Processing response with analysis, privacy method, and result
- * @throws Error if validation fails or processing errors occur
- * 
- * @example
- * ```typescript
- * const result = await processWithPrivacy({
- *   request: "Analyze this patient medical record",
- *   data: "Patient ID: 12345\nDiagnosis: Type 2 Diabetes...",
- *   overrideLevel: "MAXIMUM" // Optional: force specific level
- * });
- * 
- * console.log(result.privacy.level); // "MAXIMUM"
- * console.log(result.analysis.sensitivityScore); // 85
- * console.log(result.simulatedResult); // AI response
- * ```
  */
 export async function processWithPrivacy(req: ProcessRequest): Promise<ProcessResponse> {
   try {
-    // Input validation — check type first, then emptiness
     if (req.request === null || req.request === undefined || typeof req.request !== "string") {
       throw new Error("Request must be a non-empty string");
     }
@@ -380,19 +396,11 @@ export async function processWithPrivacy(req: ProcessRequest): Promise<ProcessRe
       throw new Error("Data exceeds maximum length of 100,000 characters");
     }
     
-    // Step 1: Analyze sensitivity
     const analysis = analyzeSensitivity(req.request, req.data);
-    
-    // Step 2: Determine privacy level (use override if provided)
     const level = req.overrideLevel || analysis.recommendedLevel;
-    
-    // Step 3: Get privacy method details
     const privacy = getPrivacyResult(level);
-    
-    // Step 4: Simulate AI processing result
     const simulatedResult = generateSimulatedResult(req.request, level, analysis.category);
     
-    // Simulate async processing
     await new Promise(resolve => setTimeout(resolve, 600));
     
     return {
